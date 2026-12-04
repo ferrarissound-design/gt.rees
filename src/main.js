@@ -390,13 +390,13 @@ function buildType(T) {
   for (let i = 0; i < NS; i++) {
     const u = 0.5 - 0.5 * Math.cos(Math.PI * i / (NS - 1)), s = sect(u), rg = ring(s).out;
     for (let j = 0; j <= M; j++) {
-      let [x, y] = rg[j], c = 1;
+      let [x, y] = rg[j], c = 0.62 + 0.38 * clamp((y - 0.17) / 0.33, 0, 1);
       let z = s.z, moved = 0;
       for (const wz of WHEEL_Z) {
         const dz = z - wz, dy = y - 0.34, AR = 0.42;
         if (Math.abs(x) > 0.85 * s.w && s.w > 0.5 && y < 0.735) {
-          if (dy >= 0 && dz * dz + dy * dy < AR * AR) { const l = Math.hypot(dz, dy) || 1; z = wz + dz / l * AR; y = 0.34 + dy / l * AR; c = 0.25; moved = 1; }
-          else if (dy < 0 && Math.abs(dz) < AR) { z = wz + Math.sign(dz || 1) * AR; c = 0.25; moved = 1; }
+          if (dy >= 0 && dz * dz + dy * dy < AR * AR) { const l = Math.hypot(dz, dy) || 1; z = wz + dz / l * AR; y = 0.34 + dy / l * AR; c = 0.2; moved = 1; }
+          else if (dy < 0 && Math.abs(dz) < AR) { z = wz + Math.sign(dz || 1) * AR; c = 0.2; moved = 1; }
         }
       }
       pos.push(x, y, z); uv.push(u, j / M); col.push(c, c, c); cut.push(moved);
@@ -451,34 +451,48 @@ const TYPES = { coupe: buildType(BODY_TYPES.coupe), sedan: buildType(BODY_TYPES.
 const MODELS = { 'Kestrel GT4': 'coupe', 'Brava R': 'sedan', 'Halden S': 'coupe', 'Mistral RS': 'sedan', 'Okami 4R': 'coupe' };
 
 const hex = (c) => '#' + c.toString(16).padStart(6, '0');
-// livery canvas: x = along the car (rear→front), y = arc length around the
-// section (canvas bottom = underside → car's left side → roof → right side → top)
-function liveryTex(TY, color, accent, num, pattern) {
+// Paint finishes. Each texture below is drawn twice from the same layout: once for
+// colour, once as a packed mask (R = clearcoat, G = roughness, B = metalness) so
+// paint, vinyl decals, matte trim and glass each get their own surface response.
+const FINISHES = {
+  metallic: { rough: 0.38, metal: 0.62, flakes: 0.28, iri: 0 },
+  solid: { rough: 0.3, metal: 0.04, flakes: 0, iri: 0 },
+  pearl: { rough: 0.32, metal: 0.3, flakes: 0.12, iri: 0.45 },
+};
+const orm = (cc, r, m) => `rgb(${Math.round(cc * 255)},${Math.round(r * 255)},${Math.round(m * 255)})`;
+function palette(mode, color, accent, fin) {
+  if (mode === 'color') return { paint: hex(color), accent: hex(accent), matte: '#121316', intake: '#08090b', vent: 'rgba(0,0,0,.72)', seam: 'rgba(0,0,0,.5)', vinyl: '#f4f4f0', ink: '#111', white: 'rgba(255,255,255,.95)', outline: 'rgba(0,0,0,.5)', small: 'rgba(0,0,0,.8)', glass: '#0a0e13', frame: '#030405' };
+  const p = orm(1, fin.rough, fin.metal), vinyl = orm(0.35, 0.42, 0), matte = orm(0, 0.78, 0);
+  return { paint: p, accent: p, matte, intake: orm(0, 0.9, 0), vent: matte, seam: orm(0.6, 0.6, 0), vinyl, ink: vinyl, white: vinyl, outline: vinyl, small: vinyl, glass: orm(1, 0.04, 0), frame: orm(0, 0.7, 0) };
+}
+function dualTex(w, h, draw) {
+  return { map: canvasTex(w, h, (g) => draw(g, 'color')), orm: canvasTex(w, h, (g) => draw(g, 'orm'), { srgb: false }) };
+}
+// livery: x = along the car (rear→front), y = arc length around the section
+// (canvas bottom = underside → car's left side → roof → right side → top)
+function liveryTex(TY, color, accent, num, pattern, fin) {
   const { lo, hi, per } = TY.vm;
-  return canvasTex(1024, 1024, (g, w, h) => {
-    const Y = (v) => (1 - v) * h, X = (u) => u * w, M = (m) => m / per;   // metres around → v
+  return dualTex(1024, 1024, (g, mode) => {
+    const w = 1024, h = 1024, C = palette(mode, color, accent, fin);
+    const Y = (v) => (1 - v) * h, X = (u) => u * w, M = (m) => m / per;
     const mid = (lo + hi) / 2, crease = lo + (hi - lo) * 0.7;
-    const both = (fn) => { fn(false); fn(true); };          // left side, then mirrored right side
+    const both = (fn) => { fn(false); fn(true); };
     const V = (v, r) => r ? 1 - v : v;
-    g.fillStyle = hex(color); g.fillRect(0, 0, w, h);
-    g.fillStyle = hex(accent);
-    if (pattern === 0) { // twin stripes over the top, nose to tail
+    g.fillStyle = C.paint; g.fillRect(0, 0, w, h);
+    g.fillStyle = C.accent;
+    if (pattern === 0) {
       for (const [a, b] of [[0.09, 0.2], [-0.2, -0.09]]) g.fillRect(0, Y(0.5 + M(b)), w, Y(0.5 + M(a)) - Y(0.5 + M(b)));
-    } else if (pattern === 1) { // angular sash across the doors
+    } else if (pattern === 1) {
       both((r) => { g.beginPath(); g.moveTo(X(0.22), Y(V(lo, r))); g.lineTo(X(0.42), Y(V(lo, r))); g.lineTo(X(0.66), Y(V(hi, r))); g.lineTo(X(0.46), Y(V(hi, r))); g.closePath(); g.fill(); });
-    } else { // two-tone: accent below the crease line
+    } else {
       both((r) => { const a = Y(V(lo - M(0.05), r)), b = Y(V(lo + (hi - lo) * 0.42, r)); g.fillRect(0, Math.min(a, b), w, Math.abs(b - a)); });
     }
-    // crease pinstripe
     both((r) => { g.fillRect(0, Y(V(crease, r)) - 2, w, 4); });
-    // underside, sills
-    g.fillStyle = '#121316';
+    g.fillStyle = C.matte;
     both((r) => { const a = Y(V(0, r)), b = Y(V(lo + M(0.05), r)); g.fillRect(0, Math.min(a, b), w, Math.abs(b - a)); });
-    // front intake (lower nose) and rear diffuser area
-    g.fillStyle = '#08090b'; g.fillRect(X(0.983), 0, w, h * (lo + M(0.12))); g.fillRect(X(0.983), Y(lo + M(0.12)), w, h);
+    g.fillStyle = C.intake; g.fillRect(X(0.983), 0, w, h * (lo + M(0.12))); g.fillRect(X(0.983), Y(lo + M(0.12)), w, h);
     g.fillRect(0, 0, X(0.012), h * (lo + M(0.1))); g.fillRect(0, Y(lo + M(0.1)), X(0.012), h);
-    // vents: louvres on the front fenders, gill behind the front wheel, bonnet extractors
-    g.fillStyle = 'rgba(0,0,0,.72)';
+    g.fillStyle = C.vent;
     both((r) => {
       const v0 = V(hi + M(0.04), r), v1 = V(hi + M(0.2), r);
       for (let k = 0; k < 8; k++) g.fillRect(X(0.77 + k * 0.011), Math.min(Y(v0), Y(v1)), 3, Math.abs(Y(v1) - Y(v0)));
@@ -486,44 +500,66 @@ function liveryTex(TY, color, accent, num, pattern) {
       for (let k = 0; k < 4; k++) g.fillRect(X(0.672 + k * 0.008), Math.min(Y(s0), Y(s1)), 5, Math.abs(Y(s1) - Y(s0)));
     });
     g.fillRect(X(0.84), Y(0.5 + M(0.3)), X(0.07), Y(0.5 - M(0.3)) - Y(0.5 + M(0.3)));
-    g.fillStyle = hex(color); for (let k = 0; k < 6; k++) g.fillRect(X(0.845 + k * 0.011), Y(0.5 + M(0.3)), 4, Y(0.5 - M(0.3)) - Y(0.5 + M(0.3)));
-    // panel seams: doors and bonnet shut lines
-    g.strokeStyle = 'rgba(0,0,0,.5)'; g.lineWidth = 2;
+    g.fillStyle = C.paint; for (let k = 0; k < 6; k++) g.fillRect(X(0.845 + k * 0.011), Y(0.5 + M(0.3)), 4, Y(0.5 - M(0.3)) - Y(0.5 + M(0.3)));
+    g.strokeStyle = C.seam; g.lineWidth = 2;
     both((r) => {
       for (const u of [0.33, 0.63]) { g.beginPath(); g.moveTo(X(u), Y(V(lo + M(0.04), r))); g.lineTo(X(u + 0.008), Y(V(hi + M(0.02), r))); g.stroke(); }
       g.beginPath(); g.moveTo(X(0.72), Y(V(hi + M(0.22), r))); g.lineTo(X(0.97), Y(V(hi + M(0.22), r))); g.stroke();
     });
-    // number roundels (sides + bonnet) and sponsor names
     const side = (cx, cy, r, draw) => { g.save(); g.translate(cx, cy); if (!r) g.scale(-1, 1); else g.scale(1, -1); draw(); g.restore(); };
     const roundel = () => {
-      g.fillStyle = '#f4f4f0'; g.beginPath(); g.roundRect(-46, -40, 92, 80, 10); g.fill();
-      g.fillStyle = '#111'; g.font = '800 72px "Barlow Condensed",sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(num, 0, 5);
+      g.fillStyle = C.vinyl; g.beginPath(); g.roundRect(-46, -40, 92, 80, 10); g.fill();
+      g.fillStyle = C.ink; g.font = '800 72px "Barlow Condensed",sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(num, 0, 5);
     };
     both((r) => side(X(0.49), Y(V(mid, r)), r, roundel));
     g.save(); g.translate(X(0.73), Y(0.5)); g.transform(0, -1, -1, 0, 0, 0); g.scale(0.8, 0.8); roundel(); g.restore();
     const sponsor = ['VOLTA', 'KAIRO', 'LUMEN', 'NORTHPEAK'][num % 4];
-    both((r) => side(X(0.585), Y(V(lo + (hi - lo) * 0.32, r)), r, () => { g.fillStyle = 'rgba(255,255,255,.95)'; g.strokeStyle = 'rgba(0,0,0,.5)'; g.lineWidth = 3; g.font = 'italic 800 30px "Barlow Condensed",sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.strokeText(sponsor, 0, 0); g.fillText(sponsor, 0, 0); }));
-    both((r) => side(X(0.585), Y(V(lo + (hi - lo) * 0.52, r)), r, () => { g.fillStyle = 'rgba(0,0,0,.8)'; g.font = '700 19px "Barlow Condensed",sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('RIVERBEND CUP', 0, 0); }));
+    both((r) => side(X(0.585), Y(V(lo + (hi - lo) * 0.32, r)), r, () => { g.fillStyle = C.white; g.strokeStyle = C.outline; g.lineWidth = 3; g.font = 'italic 800 30px "Barlow Condensed",sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.strokeText(sponsor, 0, 0); g.fillText(sponsor, 0, 0); }));
+    both((r) => side(X(0.585), Y(V(lo + (hi - lo) * 0.52, r)), r, () => { g.fillStyle = C.small; g.font = '700 19px "Barlow Condensed",sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('RIVERBEND CUP', 0, 0); }));
+    if (mode === 'color') {
+      // road grime and occlusion: darken towards the sills and around the arches
+      g.globalCompositeOperation = 'multiply';
+      both((r) => {
+        const a = Y(V(lo, r)), b = Y(V(lo + (hi - lo) * 0.45, r)), gr = g.createLinearGradient(0, a, 0, b);
+        gr.addColorStop(0, 'rgba(150,140,125,1)'); gr.addColorStop(1, 'rgba(255,255,255,1)');
+        g.fillStyle = gr; g.fillRect(0, Math.min(a, b), w, Math.abs(b - a));
+      });
+      for (const wu of [0.204, 0.811]) {
+        const rg = g.createRadialGradient(X(wu), 0, 10, X(wu), 0, 150); rg.addColorStop(0, 'rgba(170,160,150,1)'); rg.addColorStop(1, 'rgba(255,255,255,1)');
+        for (const yy of [Y(lo + (hi - lo) * 0.2), Y(1 - lo - (hi - lo) * 0.2)]) { g.save(); g.translate(0, yy); g.fillStyle = rg; g.fillRect(X(wu) - 150, -150, 300, 300); g.restore(); }
+      }
+      g.globalCompositeOperation = 'source-over';
+    }
   });
 }
-// greenhouse canvas: x = along the cabin, y = arc length: left belt → roof → right belt
-function glassTex(TY, color, accent) {
+// greenhouse: x = along the cabin, y = arc length: left belt → roof → right belt
+function glassTex(TY, color, accent, fin) {
   const T = TY.T, G = T.glass, [g0, g1] = T.gh, gv = TY.ghV;
-  return canvasTex(512, 512, (g, w, h) => {
+  return dualTex(512, 512, (g, mode) => {
+    const w = 512, h = 512, C = palette(mode, color, accent, fin);
     const X = (u) => (u - g0) / (g1 - g0) * w, Y = (v) => (1 - v) * h;
-    g.fillStyle = hex(color); g.fillRect(0, 0, w, h);
-    const dark = '#0a0e13';
-    const poly = (pts) => { g.beginPath(); pts.forEach(([u, v], i) => i ? g.lineTo(X(u), Y(v)) : g.moveTo(X(u), Y(v))); g.closePath(); g.fillStyle = dark; g.fill(); g.strokeStyle = '#030405'; g.lineWidth = 5; g.stroke(); };
+    g.fillStyle = C.paint; g.fillRect(0, 0, w, h);
+    const poly = (pts) => { g.beginPath(); pts.forEach(([u, v], i) => i ? g.lineTo(X(u), Y(v)) : g.moveTo(X(u), Y(v))); g.closePath(); g.fillStyle = C.glass; g.fill(); g.strokeStyle = C.frame; g.lineWidth = 5; g.stroke(); };
     const sf = G.sideF, sr = G.sideR, top = gv * 0.86, bot = gv * 0.12;
     poly([[sr + 0.04, top], [sf - 0.08, top], [sf + 0.03, bot], [sr, bot]]);
     poly([[sr + 0.04, 1 - top], [sf - 0.08, 1 - top], [sf + 0.03, 1 - bot], [sr, 1 - bot]]);
     poly([[G.front, gv + 0.02], [1.0, gv + 0.0], [1.0, 1 - gv], [G.front, 1 - gv - 0.02]]);
     poly([[g0, gv + 0.03], [G.rear, gv + 0.03], [G.rear, 1 - gv - 0.03], [g0, 1 - gv - 0.03]]);
-    // roof: accent panel with a small intake
-    g.fillStyle = hex(accent); g.fillRect(X(G.rear) + 6, Y(0.56), X(G.front) - X(G.rear) - 12, Y(0.44) - Y(0.56));
-    g.fillStyle = '#0b0c0e'; g.fillRect(X(G.front) - 40, Y(0.53), 26, Y(0.47) - Y(0.53));
+    g.fillStyle = C.accent; g.fillRect(X(G.rear) + 6, Y(0.56), X(G.front) - X(G.rear) - 12, Y(0.44) - Y(0.56));
+    g.fillStyle = C.matte; g.fillRect(X(G.front) - 40, Y(0.53), 26, Y(0.47) - Y(0.53));
   });
 }
+// metallic flake: fine random normals under a smooth clearcoat
+const flakeTex = canvasTex(256, 256, (g, w, h) => {
+  const img = g.createImageData(w, h);
+  for (let i = 0; i < w * h; i++) { img.data[i * 4] = 128 + (R() - 0.5) * 150; img.data[i * 4 + 1] = 128 + (R() - 0.5) * 150; img.data[i * 4 + 2] = 255; img.data[i * 4 + 3] = 255; }
+  g.putImageData(img, 0, 0);
+}, { rep: [36, 36], srgb: false });
+
+// live reflections: a cube map of the real surroundings, captured around the player's car
+const cubeRT = new THREE.WebGLCubeRenderTarget(IS_TOUCH ? 128 : 256, { type: THREE.HalfFloatType });
+const cubeCam = new THREE.CubeCamera(0.5, 1800, cubeRT);
+const REFL = cubeRT.texture;
 
 const carbonMat = new THREE.MeshPhysicalMaterial({ color: 0x15161a, roughness: 0.42, metalness: 0.15, clearcoat: 0.8, clearcoatRoughness: 0.2 });
 const tyreMat = STD({ color: 0x161617, roughness: 0.9 });
@@ -566,9 +602,17 @@ const wingG = (() => {
 function makeCar(model, color, accent, num) {
   const type = MODELS[model], TY = TYPES[type], T = TY.T, pattern = num % 3;
   const root = new THREE.Group(), body = new THREE.Group(); root.add(body);
-  const paint = new THREE.MeshPhysicalMaterial({ map: liveryTex(TY, color, accent, num, pattern), vertexColors: true, metalness: 0.35, roughness: 0.36, clearcoat: 1, clearcoatRoughness: 0.035 });
+  const fin = FINISHES[['metallic', 'solid', 'metallic', 'pearl'][num % 4]];
+  const lv = liveryTex(TY, color, accent, num, pattern, fin);
+  const paint = new THREE.MeshPhysicalMaterial({
+    map: lv.map, vertexColors: true, roughness: 1, metalness: 1, clearcoat: 1, clearcoatRoughness: 0.03,
+    roughnessMap: lv.orm, metalnessMap: lv.orm, clearcoatMap: lv.orm, envMap: REFL, envMapIntensity: 1.0,
+    normalMap: fin.flakes ? flakeTex : null, normalScale: new THREE.Vector2(fin.flakes, fin.flakes),
+    iridescence: fin.iri, iridescenceIOR: 1.35, iridescenceThicknessRange: [180, 420],
+  });
   const b = new THREE.Mesh(TY.body, paint); b.castShadow = true; b.receiveShadow = true; body.add(b);
-  const gl = new THREE.Mesh(TY.glass, new THREE.MeshPhysicalMaterial({ map: glassTex(TY, color, accent), metalness: 0.3, roughness: 0.12, clearcoat: 1, clearcoatRoughness: 0.02, envMapIntensity: 1.3 }));
+  const gt = glassTex(TY, color, accent, fin);
+  const gl = new THREE.Mesh(TY.glass, new THREE.MeshPhysicalMaterial({ map: gt.map, roughness: 1, metalness: 1, clearcoat: 1, clearcoatRoughness: 0.02, roughnessMap: gt.orm, metalnessMap: gt.orm, clearcoatMap: gt.orm, envMap: REFL, normalMap: fin.flakes ? flakeTex : null, normalScale: new THREE.Vector2(fin.flakes * 0.5, fin.flakes * 0.5) }));
   gl.castShadow = true; body.add(gl);
   // lights: lens + dark bezel, placed on the surface
   const lamp = (pl, lens) => {
@@ -577,7 +621,7 @@ function makeCar(model, color, accent, num) {
   };
   TY.heads.forEach((p) => lamp(p, headLensMat)); TY.tails.forEach((p) => lamp(p, tailLensMat));
   // mirrors
-  const plain = new THREE.MeshPhysicalMaterial({ color, metalness: 0.35, roughness: 0.36, clearcoat: 1, clearcoatRoughness: 0.035 });
+  const plain = new THREE.MeshPhysicalMaterial({ color, metalness: fin.metal, roughness: fin.rough, clearcoat: 1, clearcoatRoughness: 0.03, envMap: REFL });
   for (const s of [-1, 1]) {
     const [mx, my, mz] = TY.mirror;
     const hsg = new THREE.Mesh(cubeG, plain); hsg.scale.set(0.085, 0.042, 0.06); hsg.rotation.y = 0.15; hsg.position.set(s * mx, my - 0.03, mz); body.add(hsg);
@@ -604,7 +648,7 @@ function makeCar(model, color, accent, num) {
     const wall = new THREE.Mesh(wellWallG, linerMat); wall.position.set(side * 0.73, 0.41, wz); root.add(wall);
   }
   // wheels
-  const rimMat = STD({ color: [0x2b2d31, 0xaab0b8, 0x4a4036][num % 3], roughness: 0.28, metalness: 0.95 });
+  const rimMat = STD({ color: [0x2b2d31, 0xaab0b8, 0x4a4036][num % 3], roughness: 0.28, metalness: 0.95, envMap: REFL });
   const calMat = STD({ color: [0xd2232a, 0xf2c21b, 0x1d5fd1][num % 3], roughness: 0.45 });
   const wheels = [];
   for (const wz of WHEEL_Z) for (const side of [1, -1]) {
@@ -1088,6 +1132,7 @@ S.phase = 'title';
 
 /* ---------------------------------------------------------------- loop */
 const clock = new THREE.Clock();
+let reflT = 0;
 let acc = 0;
 const FIXED = 1 / 120;
 const tmpV = new THREE.Vector4();
@@ -1135,6 +1180,13 @@ function frame() {
   msgEl.style.opacity = S.t < S.msgT ? 1 : 0;
   drawMap(); drawDash(); audio();
   // render: main view, then rear-view mirror
+  if (S.t - reflT > (IS_TOUCH ? 0.6 : 0.25) || reflT === 0) {
+    reflT = S.t || 0.001;
+    for (const c of cars) { c.root.visible = false; if (c.tag) c.tag.userData.v = c.tag.visible, c.tag.visible = false; }
+    cubeCam.position.set(me.x, H(me.x, me.z) + 1.0, me.z);
+    renderer.setScissorTest(false); cubeCam.update(renderer, scene); REFL.needsPMREMUpdate = true;
+    for (const c of cars) { c.root.visible = true; if (c.tag) c.tag.visible = c.tag.userData.v; }
+  }
   sun.shadow.needsUpdate = true; renderer.shadowMap.needsUpdate = true;
   renderer.setScissorTest(false);
   renderer.setViewport(0, 0, innerWidth, innerHeight);
