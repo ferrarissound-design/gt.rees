@@ -20,7 +20,7 @@ const MAX_ANISO = renderer.capabilities.getMaxAnisotropy();
 
 const scene = new THREE.Scene();
 const FOG = new THREE.Color(0xc3c6c4);
-scene.fog = new THREE.FogExp2(FOG, 0.00046);
+scene.fog = new THREE.FogExp2(FOG, 0.00056);
 const camera = new THREE.PerspectiveCamera(62, innerWidth / innerHeight, 0.1, 7000);
 const mirrorCam = new THREE.PerspectiveCamera(42, 4.2, 0.3, 1500);
 
@@ -158,6 +158,106 @@ const VPROF = new Float32Array(N);
   for (let pass = 0; pass < 3; pass++) for (let j = N - 1; j >= 0; j--) { const i = j, n = (j + 1) % N; VPROF[i] = Math.min(VPROF[i], Math.sqrt(VPROF[n] ** 2 + 2 * 10.5 * DS)); }
 }
 
+/* ---------------------------------------------------------------- wet track */
+// Just after a shower. Standing water mirrors the world through a planar reflection,
+// re-rendered every frame about the local plane of the road under the player; the rest
+// of the tarmac is a damp sheen whose reflections smear into vertical streaks.
+const WET = {
+  rt: new THREE.WebGLRenderTarget(16, 16, { type: THREE.HalfFloatType }),
+  cam: new THREE.PerspectiveCamera(),
+  scale: IS_TOUCH ? 0.35 : 0.5,
+  ground: new Set(),
+  u: { tRefl: { value: null }, uReflMat: { value: new THREE.Matrix4() }, uReflOn: { value: 0 }, tPuddle: { value: null }, uTexel: { value: new THREE.Vector2() } },
+};
+WET.u.tRefl.value = WET.rt.texture;
+WET.u.tPuddle.value = (() => {
+  // tiling noise: R = standing water, G/B = fine ripples that distort the reflection
+  const S = 256, hp = (a, b, p) => { a = ((a % p) + p) % p; b = ((b % p) + p) % p; const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+  const pn = (x, y, p) => { const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi, u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf); return lerp(lerp(hp(xi, yi, p), hp(xi + 1, yi, p), u), lerp(hp(xi, yi + 1, p), hp(xi + 1, yi + 1, p), u), v); };
+  return canvasTex(S, S, (g) => {
+    const img = g.createImageData(S, S);
+    for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+      let f = 0, a = 0.5, fr = 4; for (let o = 0; o < 4; o++) { f += a * pn(x / S * fr, y / S * fr, fr); a *= 0.5; fr *= 2; }
+      const i = (y * S + x) * 4, w = clamp((f / 0.9375 - 0.665) / 0.05, 0, 1);
+      img.data[i] = 255 * w * w * (3 - 2 * w); img.data[i + 1] = 255 * pn(x / S * 32, y / S * 32, 32); img.data[i + 2] = 255 * pn(x / S * 32 + 9.5, y / S * 32 + 3.5, 32); img.data[i + 3] = 255;
+    }
+    g.putImageData(img, 0, 0);
+  }, { srgb: false });
+})();
+function wetify(mat, { road = false, damp = 0.6 } = {}) {
+  if (road) mat.defines = { ...(mat.defines || {}), WET_ROAD: '' };
+  mat.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, WET.u, { uDamp: { value: damp } });
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform mat4 uReflMat; varying vec4 vReflUv; varying vec3 vWPos;')
+      .replace('#include <fog_vertex>', '#include <fog_vertex>\n{ vec4 wp = modelMatrix * vec4( transformed, 1.0 ); vWPos = wp.xyz; vReflUv = uReflMat * wp; }');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <clipping_planes_pars_fragment>', `#include <clipping_planes_pars_fragment>
+uniform sampler2D tRefl, tPuddle; uniform float uReflOn, uDamp; uniform vec2 uTexel; varying vec4 vReflUv; varying vec3 vWPos;
+float wetPuddle() {
+  float p = texture2D( tPuddle, vWPos.xz / 46.0 ).r;
+  #if defined( WET_ROAD ) && defined( USE_MAP )
+  float e = abs( vMapUv.x - 0.5 ) * 2.0;   // water gathers at the edges of the cambered road
+  p = max( p, smoothstep( 0.82, 0.95, e ) * smoothstep( 0.3, 0.55, texture2D( tPuddle, vWPos.xz / 11.0 ).r + 0.3 * texture2D( tPuddle, vWPos.xz / 5.0 ).g ) );
+  #endif
+  return p;
+}`)
+      .replace('#include <map_fragment>', '#include <map_fragment>\nfloat wP = wetPuddle();\ndiffuseColor.rgb *= mix( 1.0 - 0.5 * uDamp, 0.3, wP );')
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = mix( roughnessFactor * mix( 1.0, 0.45, uDamp ), 0.03, wP );')
+      .replace('#include <normal_fragment_maps>', '#include <normal_fragment_maps>\nnormal = normalize( mix( normal, nonPerturbedNormal, wP ) );')
+      .replace('#include <opaque_fragment>', `if ( uReflOn > 0.5 ) {
+  vec2 dn = texture2D( tPuddle, vWPos.xz / 2.7 ).gb - 0.5;
+  vec2 ruv = vReflUv.xy / vReflUv.w + dn * mix( 0.02, 0.004, wP );
+  float spread = mix( 13.0, 1.2, wP );
+  vec3 rc = vec3( 0.0 );
+  for ( int k = -3; k <= 3; k ++ ) rc += texture2D( tRefl, clamp( ruv + vec2( 0.12, 1.0 ) * float( k ) * spread * uTexel, 0.002, 0.998 ) ).rgb;
+  rc /= 7.0;
+  float nv = clamp( dot( normal, normalize( vViewPosition ) ), 0.0, 1.0 );
+  float fr = 0.02 + 0.98 * pow( 1.0 - nv, 5.0 );
+  outgoingLight = mix( outgoingLight, rc, clamp( fr * mix( uDamp * 0.42, 1.15, wP ), 0.0, 1.0 ) );
+}
+#include <opaque_fragment>`);
+  };
+  WET.ground.add(mat);
+  return mat;
+}
+function sizeWet() {
+  const v = renderer.getDrawingBufferSize(new THREE.Vector2());
+  const w = Math.max(16, Math.round(v.x * WET.scale)), h = Math.max(16, Math.round(v.y * WET.scale));
+  WET.rt.setSize(w, h); WET.u.uTexel.value.set(1 / w, 1 / h);
+}
+sizeWet();
+const _wn = new THREE.Vector3(), _wp = new THREE.Vector3(), _wc = new THREE.Vector3(), _wv = new THREE.Vector3(), _wl = new THREE.Vector3(), _wt = new THREE.Vector3();
+const _wr = new THREE.Matrix4(), _wpl = new THREE.Plane(), _wcp = new THREE.Vector4(), _wq = new THREE.Vector4();
+// mirror camera about the road plane under (x, z); oblique near plane clips everything below it
+function renderWet(x, z) {
+  const d = 14, hx = H(x + d, z) - H(x - d, z), hz = H(x, z + d) - H(x, z - d);
+  _wn.set(-hx / (2 * d), 1, -hz / (2 * d)).normalize();
+  _wp.set(x, H(x, z) + 0.06, z);
+  _wc.setFromMatrixPosition(camera.matrixWorld);
+  _wv.subVectors(_wp, _wc);
+  if (_wv.dot(_wn) > 0) { WET.u.uReflOn.value = 0; return; }
+  _wv.reflect(_wn).negate().add(_wp);
+  _wr.extractRotation(camera.matrixWorld);
+  _wl.set(0, 0, -1).applyMatrix4(_wr).add(_wc);
+  _wt.subVectors(_wp, _wl).reflect(_wn).negate().add(_wp);
+  const vc = WET.cam;
+  vc.position.copy(_wv); vc.up.set(0, 1, 0).applyMatrix4(_wr).reflect(_wn); vc.lookAt(_wt);
+  vc.far = camera.far; vc.updateMatrixWorld(); vc.projectionMatrix.copy(camera.projectionMatrix);
+  WET.u.uReflMat.value.set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1).multiply(vc.projectionMatrix).multiply(vc.matrixWorldInverse);
+  _wpl.setFromNormalAndCoplanarPoint(_wn, _wp.addScaledVector(_wn, 0.04)).applyMatrix4(vc.matrixWorldInverse);
+  _wcp.set(_wpl.normal.x, _wpl.normal.y, _wpl.normal.z, _wpl.constant);
+  const e = vc.projectionMatrix.elements;
+  _wq.set((Math.sign(_wcp.x) + e[8]) / e[0], (Math.sign(_wcp.y) + e[9]) / e[5], -1, (1 + e[10]) / e[14]);
+  _wcp.multiplyScalar(2 / _wcp.dot(_wq));
+  e[2] = _wcp.x; e[6] = _wcp.y; e[10] = _wcp.z + 1 - 0.003; e[14] = _wcp.w;
+  WET.u.uReflOn.value = 0;
+  renderer.setRenderTarget(WET.rt); renderer.clear(); renderer.render(scene, vc); renderer.setRenderTarget(null);
+  WET.u.uReflOn.value = 1;
+}
+camera.layers.enable(1); camera.layers.enable(2);
+mirrorCam.layers.enable(1); mirrorCam.layers.enable(2);
+
 /* ---------------------------------------------------------------- world geometry */
 const STD = (o) => new THREE.MeshStandardMaterial(o);
 function ribbon(offA, offB, lift, mat, filter, vScale, { across = 4, vertical = false, h0 = 0, h1 = 0 } = {}) {
@@ -186,14 +286,14 @@ function ribbon(offA, offB, lift, mat, filter, vScale, { across = 4, vertical = 
   const m = new THREE.Mesh(g, mat); m.receiveShadow = true; scene.add(m); return m;
 }
 // road
-ribbon(-HW, HW, 0.06, STD({ map: asphaltTex, bumpMap: asphaltBump, bumpScale: 0.6, roughness: 0.88, metalness: 0, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }), null, 14, { across: 6 });
+ribbon(-HW, HW, 0.06, wetify(STD({ map: asphaltTex, bumpMap: asphaltBump, bumpScale: 0.6, roughness: 0.8, metalness: 0, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }), { road: true, damp: 0.75 }), null, 14, { across: 6 });
 asphaltBump.repeat.set(3, 1);
 // kerbs (both sides in bends)
-const kerbMat = STD({ map: kerbTex, roughness: 0.6, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 });
+const kerbMat = wetify(STD({ map: kerbTex, roughness: 0.55, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 }), { damp: 0.8 });
 ribbon(HW, HW + KERB, (t) => 0.1 - t * 0.05, kerbMat, (i) => KERB_ON[i], 4, { across: 2 });
 ribbon(-HW - KERB, -HW, (t) => 0.05 + t * 0.05, kerbMat, (i) => KERB_ON[i], 4, { across: 2 });
 // tarmac run-off on the outside of bends
-const runMat = STD({ map: runoffTex, roughness: 0.92, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+const runMat = wetify(STD({ map: runoffTex, roughness: 0.85, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }), { damp: 0.65 });
 ribbon(HW + KERB, HW + RUN, 0.04, runMat, (i) => RUN_L[i], 10, { across: 3 });
 ribbon(-HW - RUN, -HW - KERB, 0.04, runMat, (i) => RUN_R[i], 10, { across: 3 });
 // barriers
@@ -234,8 +334,8 @@ function decal(i, lat, w, d, mat, y = 0.075) {
   const x = PX[i] + NX[i] * lat, z = PZ[i] + NZ[i] * lat; m.position.set(x, H(x, z) + y, z);
   m.rotation.z = Math.atan2(TX[i], TZ[i]); m.receiveShadow = true; scene.add(m); return m;
 }
-decal(0, 0, 2 * HW, 1.6, STD({ map: checkerTex, roughness: 0.7, polygonOffset: true, polygonOffsetFactor: -4 }));
-const lineMat = STD({ color: 0xeeeeea, roughness: 0.7, polygonOffset: true, polygonOffsetFactor: -4 });
+decal(0, 0, 2 * HW, 1.6, wetify(STD({ map: checkerTex, roughness: 0.6, polygonOffset: true, polygonOffsetFactor: -4 }), { damp: 0.7 }));
+const lineMat = wetify(STD({ color: 0xeeeeea, roughness: 0.6, polygonOffset: true, polygonOffsetFactor: -4 }), { damp: 0.7 });
 const gridSlot = (k) => { const row = k >> 1, side = k & 1; return { back: 10 + row * 9 + side * 4.5, lat: side ? -3.2 : 3.2 }; };
 for (let k = 0; k < 12; k++) { const s = gridSlot(k); const i = (N - Math.round((s.back - 2.6) / DS)) % N; decal(i, s.lat, 2.6, 0.25, lineMat); }
 
@@ -421,7 +521,7 @@ function canopyGeo(n, shape, seed, card) {
   for (let i = 0; i < N; i++) { let a = 0; for (let o = -25; o <= 25; o++) a += off[(i + o + N) % N]; sm[i] = a / 51; }
   const pos = [], col = [], idx = [], prof = [0, 0.75, 1, 0.75, 0];
   for (let i = 0; i <= N; i++) {
-    const s = i % N, brake = clamp((VPROF[s] - VPROF[(s + 25) % N]) / 10, 0, 1), a = 0.2 + 0.35 * brake;
+    const s = i % N, brake = clamp((VPROF[s] - VPROF[(s + 25) % N]) / 10, 0, 1), a = 0.42 + 0.25 * brake;
     for (let j = 0; j < 5; j++) {
       const lat = sm[s] + (j - 2) * 0.75, x = PX[s] + NX[s] * lat, z = PZ[s] + NZ[s] * lat;
       pos.push(x, H(x, z) + 0.065, z); col.push(1, 1, 1, prof[j] * a * (0.8 + 0.4 * Math.sin(i * 0.37) * Math.sin(i * 0.11)));
@@ -429,7 +529,7 @@ function canopyGeo(n, shape, seed, card) {
   }
   for (let i = 0; i < N; i++) for (let j = 0; j < 4; j++) { const a = i * 5 + j; idx.push(a, a + 5, a + 1, a + 1, a + 5, a + 6); }
   const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(col, 4)); g.setIndex(idx); g.computeVertexNormals();
-  const mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color: 0x0e0f11, vertexColors: true, transparent: true, depthWrite: false, roughness: 0.62, polygonOffset: true, polygonOffsetFactor: -5, polygonOffsetUnits: -5 }));
+  const mesh = new THREE.Mesh(g, ground(new THREE.MeshStandardMaterial({ color: 0x3f4043, vertexColors: true, transparent: true, depthWrite: false, roughness: 0.82, polygonOffset: true, polygonOffsetFactor: -5, polygonOffsetUnits: -5 })));
   mesh.receiveShadow = true; scene.add(mesh);
 }
 
@@ -485,7 +585,8 @@ function vcRibbon(cols, fn, mat) {
   const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(col, 4)); g.setIndex(idx); g.computeVertexNormals();
   const m = new THREE.Mesh(g, mat); m.receiveShadow = true; scene.add(m); return m;
 }
-const overlayMat = (f, rough = 0.9) => new THREE.MeshStandardMaterial({ vertexColors: true, transparent: true, depthWrite: false, roughness: rough, polygonOffset: true, polygonOffsetFactor: f, polygonOffsetUnits: f });
+const overlayMat = (f, rough = 0.9) => ground(new THREE.MeshStandardMaterial({ vertexColors: true, transparent: true, depthWrite: false, roughness: rough, polygonOffset: true, polygonOffsetFactor: f, polygonOffsetUnits: f }));
+function ground(m) { WET.ground.add(m); return m; }
 
 // ---- asphalt ageing: blotchy weathering, resurfaced patches and crack sealing
 vcRibbon(9, (s, j) => {
@@ -495,9 +596,9 @@ vcRibbon(9, (s, j) => {
   return light ? [lat, 0.062, 0.52, 0.52, 0.5, a] : [lat, 0.062, 0.1, 0.1, 0.11, a];
 }, overlayMat(-4));
 {
-  const fresh = STD({ color: 0x3a3b3e, roughness: 0.8, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 });
-  const old = STD({ color: 0x555658, roughness: 0.95, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 });
-  const seal = STD({ color: 0x141517, roughness: 0.45, polygonOffset: true, polygonOffsetFactor: -7, polygonOffsetUnits: -7 });
+  const fresh = wetify(STD({ color: 0x3a3b3e, roughness: 0.8, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 }), { damp: 0.75 });
+  const old = wetify(STD({ color: 0x555658, roughness: 0.95, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 }), { damp: 0.75 });
+  const seal = wetify(STD({ color: 0x141517, roughness: 0.45, polygonOffset: true, polygonOffsetFactor: -7, polygonOffsetUnits: -7 }), { damp: 0.75 });
   for (let k = 0; k < 46; k++) {
     const i = 30 + ((R() * (N - 60)) | 0), w = 1.2 + R() * 3.2, d = 1.8 + R() * 6, lat = (R() * 2 - 1) * (HW - w / 2 - 0.3);
     decal(i, lat, w, d, R() < 0.7 ? fresh : old, 0.066);
@@ -620,7 +721,7 @@ const nearStands = (x, z) => Math.abs(z) < 70 && x > -360 && x < 60;
       let f = 0, amp = 0.5, fr = 6;
       for (let o = 0; o < 5; o++) { f += amp * vnoise(x / S * fr, y / S * fr, fr); amp *= 0.5; fr *= 2; }
       const dx = x / S - 0.5, dy = y / S - 0.5, fade = clamp(1 - Math.hypot(dx, dy) * 2.1, 0, 1);
-      const a = clamp((f - 0.4) / 0.2, 0, 1) * fade, sh = 0.72 + 0.28 * clamp((f - 0.44) / 0.3, 0, 1), i = (y * S + x) * 4;
+      const a = clamp((f - 0.35) / 0.22, 0, 1) * fade, sh = 0.72 + 0.28 * clamp((f - 0.44) / 0.3, 0, 1), i = (y * S + x) * 4;
       img.data[i] = img.data[i + 1] = 255 * sh; img.data[i + 2] = 255 * Math.min(1, sh + 0.03); img.data[i + 3] = 255 * a;
     }
     g.putImageData(img, 0, 0);
@@ -631,6 +732,9 @@ const nearStands = (x, z) => Math.abs(z) < 70 && x > -360 && x < 60;
   const clouds = new THREE.Mesh(new THREE.PlaneGeometry(9000, 9000), mat);
   clouds.rotation.x = Math.PI / 2; clouds.position.y = 900; clouds.renderOrder = -1; scene.add(clouds);
 }
+
+// everything lying on the road surface lives on layer 1: drawn normally, skipped by the reflection pass
+scene.traverse((o) => { if (o.isMesh && WET.ground.has(o.material)) o.layers.set(1); });
 
 /* ---------------------------------------------------------------- cars */
 // Bodies are lofted from cross-sections (rounded, with tumblehome, fender
@@ -868,6 +972,7 @@ const flakeTex = canvasTex(256, 256, (g, w, h) => {
 // live reflections: a cube map of the real surroundings, captured around the player's car
 const cubeRT = new THREE.WebGLCubeRenderTarget(IS_TOUCH ? 128 : 256, { type: THREE.HalfFloatType });
 const cubeCam = new THREE.CubeCamera(0.5, 1800, cubeRT);
+for (const cc of cubeCam.children) cc.layers.enable(1);
 const REFL = cubeRT.texture;
 
 const carbonMat = new THREE.MeshPhysicalMaterial({ color: 0x15161a, roughness: 0.42, metalness: 0.15, clearcoat: 0.8, clearcoatRoughness: 0.2 });
@@ -968,7 +1073,7 @@ function makeCar(model, color, accent, num) {
     wheels.push({ pivot, w: spin, front: wz > 0, dir: side });
   }
   const sh = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 5.0), new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, depthWrite: false }));
-  sh.rotation.x = -Math.PI / 2; sh.position.y = 0.03; root.add(sh);
+  sh.rotation.x = -Math.PI / 2; sh.position.y = 0.03; sh.layers.set(1); root.add(sh);
   scene.add(root);
   return { root, body, wheels };
 }
@@ -1005,7 +1110,7 @@ const cars = GRID.map(([name, model, color, accent, skill], k) => {
 });
 const me = cars[4];
 for (const c of cars) if (c.ai) {
-  c.tag = new THREE.Sprite(new THREE.SpriteMaterial({ map: getTag(c.num), depthWrite: false, fog: false })); c.tag.scale.set(1.6, 0.8, 1); scene.add(c.tag);
+  c.tag = new THREE.Sprite(new THREE.SpriteMaterial({ map: getTag(c.num), depthWrite: false, fog: false })); c.tag.scale.set(1.6, 0.8, 1); c.tag.layers.set(1); scene.add(c.tag);
 }
 
 const S = { phase: 'title', t: 0, raceT: 0, lightT: 0, goAt: 0, finOrder: 0, cam: 0, manual: false, paused: false, endT: 0, msgT: 0 };
@@ -1400,6 +1505,47 @@ function updateTags(order) {
   order.forEach((c, p) => { if (c.tag && lastPos[c.num] !== p + 1) { c.tag.material.map = getTag(p + 1); c.tag.material.needsUpdate = true; lastPos[c.num] = p + 1; } });
 }
 
+/* ---------------------------------------------------------------- spray */
+// mist kicked up by the rear tyres on the wet track (layer 2: kept out of reflections)
+const SPRAY_N = IS_TOUCH ? 700 : 1800;
+const spray = { pos: new Float32Array(SPRAY_N * 3), col: new Float32Array(SPRAY_N * 4).fill(1), vel: new Float32Array(SPRAY_N * 3), age: new Float32Array(SPRAY_N).fill(9), life: new Float32Array(SPRAY_N).fill(1), str: new Float32Array(SPRAY_N), next: 0 };
+const sprayGeo = new THREE.BufferGeometry();
+sprayGeo.setAttribute('position', new THREE.BufferAttribute(spray.pos, 3).setUsage(THREE.DynamicDrawUsage));
+sprayGeo.setAttribute('color', new THREE.BufferAttribute(spray.col, 4).setUsage(THREE.DynamicDrawUsage));
+const sprayMat = new THREE.PointsMaterial({ size: 2.4, vertexColors: true, transparent: true, depthWrite: false, map: canvasTex(64, 64, (g, w, h) => {
+  const gr = g.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2); gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.45, 'rgba(255,255,255,.45)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, w, h);
+}) });
+sprayMat.color.setRGB(1.5, 1.52, 1.55);
+const sprayPts = new THREE.Points(sprayGeo, sprayMat); sprayPts.frustumCulled = false; sprayPts.layers.set(2); scene.add(sprayPts);
+for (let k = 0; k < SPRAY_N; k++) spray.col[k * 4 + 3] = 0;
+function updateSpray(dt) {
+  for (const c of cars) {
+    const sp = Math.hypot(c.vx, c.vz); if (sp < 7) continue;
+    c.sprayAcc = (c.sprayAcc || 0) + sp * dt * 1.15;
+    const fx = Math.sin(c.h), fz = Math.cos(c.h);
+    while (c.sprayAcc >= 1) {
+      c.sprayAcc--;
+      const k = spray.next; spray.next = (k + 1) % SPRAY_N;
+      const side = R() < 0.5 ? 0.8 : -0.8, bz = WHEEL_Z[1] - 0.35 - R() * 0.3;
+      const x = c.x + fx * bz + fz * side, z = c.z + fz * bz - fx * side;
+      spray.pos[k * 3] = x; spray.pos[k * 3 + 1] = H(x, z) + 0.25; spray.pos[k * 3 + 2] = z;
+      spray.vel[k * 3] = c.vx * 0.45 + (R() - 0.5) * 3 + fz * side * 1.5; spray.vel[k * 3 + 1] = 0.6 + R() * 1.8; spray.vel[k * 3 + 2] = c.vz * 0.45 + (R() - 0.5) * 3 - fx * side * 1.5;
+      spray.age[k] = 0; spray.life[k] = 0.55 + R() * 0.6; spray.str[k] = clamp(sp / 45, 0.25, 1);
+    }
+  }
+  const drag = Math.exp(-dt * 2.2);
+  for (let k = 0; k < SPRAY_N; k++) {
+    if (spray.age[k] >= spray.life[k]) { spray.col[k * 4 + 3] = 0; continue; }
+    spray.age[k] += dt;
+    for (let a = 0; a < 3; a++) { spray.vel[k * 3 + a] *= drag; spray.pos[k * 3 + a] += spray.vel[k * 3 + a] * dt; }
+    spray.vel[k * 3 + 1] -= 0.8 * dt;
+    const t = Math.min(1, spray.age[k] / spray.life[k]);
+    spray.col[k * 4 + 3] = 0.28 * spray.str[k] * Math.min(1, t * 6) * (1 - t);
+  }
+  sprayGeo.attributes.position.needsUpdate = true; sprayGeo.attributes.color.needsUpdate = true;
+}
+
 /* ---------------------------------------------------------------- flow */
 const lightsEl = $('lights'), lampEls = [...lightsEl.children];
 function setLamps(n, go) {
@@ -1478,6 +1624,7 @@ function frame() {
     }
   }
   for (const c of cars) syncCar(c, dt);
+  if (!S.paused && S.phase !== 'title') updateSpray(dt);
   updateCamera(dt);
   // HUD
   const order = standings();
@@ -1494,13 +1641,16 @@ function frame() {
     reflT = S.t || 0.001;
     for (const c of cars) { c.root.visible = false; if (c.tag) c.tag.userData.v = c.tag.visible, c.tag.visible = false; }
     cubeCam.position.set(me.x, H(me.x, me.z) + 1.0, me.z);
+    WET.u.uReflOn.value = 0;
     renderer.setScissorTest(false); cubeCam.update(renderer, scene); REFL.needsPMREMUpdate = true;
     for (const c of cars) { c.root.visible = true; if (c.tag) c.tag.visible = c.tag.userData.v; }
   }
   sun.shadow.needsUpdate = true; renderer.shadowMap.needsUpdate = true;
   renderer.setScissorTest(false);
+  renderWet(me.x, me.z);
   renderer.setViewport(0, 0, innerWidth, innerHeight);
   renderer.render(scene, camera);
+  WET.u.uReflOn.value = 0;
   const mr = $('mirror').getBoundingClientRect();
   if (mr.width > 0 && S.cam === 0 && S.phase !== 'title') {
     tmpV.set(mr.left + 2, innerHeight - mr.bottom + 2, mr.width - 4, mr.height - 4);
@@ -1524,5 +1674,5 @@ window.__grid = { S, cars, me, sim(sec, ctl) {
   }
   return standings().map((c) => [c.name, c.cross, c.fin, +c.finT.toFixed(2), +c.best.toFixed(2), Math.round(c.vf * 3.6), +c.lat.toFixed(1)]);
 } };
-addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight, false); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); });
+addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight, false); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); sizeWet(); });
 frame();
