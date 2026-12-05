@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Grid Five</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800&display=swap">
+<style>
+/*
+VOICE: a club-racing broadcast: calm, technical, fast to read at speed.
+IDEA: the trackside timing screen bolted to a dashboard.
+PICTURE: the 3D race itself fills the screen; HUD sits at the edges.
+COLOUR and TYPE: smoked-glass panels, white figures, one signal orange; Barlow Condensed.
+LAYOUT: race state top-left, mirror + lap clock top-centre, map top-right, instruments bottom-centre.
+*/
+:root{--glass:rgba(10,12,16,.62);--line:rgba(255,255,255,.14);--ink:#f4f5f7;--dim:#a9b0bb;--sig:#ff6a1a;--you:#ffd21f;color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;overflow:hidden;background:#000;color:var(--ink);font:600 16px/1.2 "Barlow Condensed",system-ui,sans-serif;font-variant-numeric:tabular-nums;-webkit-user-select:none;user-select:none;touch-action:none}
+canvas#gl{position:fixed;inset:0;width:100%;height:100%;display:block}
+#vig{position:fixed;inset:0;pointer-events:none;z-index:1;background:radial-gradient(ellipse 75% 70% at 50% 46%,transparent 58%,rgba(10,6,0,.32))}
+.hud{position:fixed;pointer-events:none;z-index:2}
+.panel{background:var(--glass);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);border:1px solid var(--line);border-radius:4px}
+#race{top:clamp(10px,2.2vw,28px);left:clamp(10px,2.2vw,28px);display:flex;gap:2px}
+#race .cell{padding:6px 14px 8px}
+#race .k{font-size:13px;color:var(--dim);letter-spacing:.02em}
+#race .v{font-size:clamp(30px,3.4vw,46px);font-weight:800;line-height:1}
+#race .v small{font-size:.55em;color:var(--dim);font-weight:600}
+#posbig{background:var(--sig);color:#111;border-color:transparent}
+#posbig .k{color:#3a1a05}
+#board{top:calc(clamp(10px,2.2vw,28px) + clamp(62px,6.2vw,80px));left:clamp(10px,2.2vw,28px);width:clamp(190px,18vw,250px);font-size:clamp(14px,1.3vw,17px)}
+.row{display:grid;grid-template-columns:30px 1fr auto;align-items:center;height:clamp(24px,2.3vw,30px);margin-bottom:2px;background:var(--glass);border-left:4px solid var(--c,#888)}
+.row b{text-align:center;font-weight:800}
+.row span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-left:6px}
+.row i{font-style:normal;padding:0 8px;font-size:.88em;color:var(--dim)}
+.row.me{background:rgba(255,210,31,.92);color:#111}
+.row.me i{color:#5b1d00;font-weight:700}
+#clock{top:clamp(8px,1.4vw,18px);left:50%;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:6px}
+#mirror{width:clamp(220px,34vw,520px);aspect-ratio:4.2/1;border:2px solid rgba(255,255,255,.35);border-radius:10px;box-shadow:0 4px 18px rgba(0,0,0,.35)}
+#lap{padding:4px 14px;font-size:clamp(22px,2.4vw,34px);font-weight:700;letter-spacing:.03em}
+#best{font-size:14px;color:var(--dim);text-shadow:0 1px 3px #000}
+#map{top:clamp(10px,2vw,24px);right:clamp(10px,2vw,24px);width:clamp(120px,14vw,200px);height:clamp(120px,14vw,200px)}
+#dash{bottom:clamp(6px,1.2vw,14px);left:50%;transform:translateX(-50%);width:clamp(280px,27vw,400px);aspect-ratio:2.25/1}
+#total{bottom:clamp(10px,2vw,24px);left:clamp(10px,2vw,24px);font-size:clamp(20px,2vw,28px);padding:4px 12px}
+#keys{bottom:clamp(10px,2vw,24px);right:clamp(10px,2vw,24px);font-size:13px;color:var(--dim);padding:6px 10px;line-height:1.5;text-align:right}
+#keys kbd{font:inherit;color:var(--ink);border:1px solid var(--line);border-radius:3px;padding:0 4px}
+#msg{top:38%;left:50%;transform:translate(-50%,-50%);font-size:clamp(40px,7vw,96px);font-weight:800;text-shadow:0 4px 24px rgba(0,0,0,.6);white-space:nowrap}
+#lights{top:24%;left:50%;transform:translateX(-50%);display:flex;gap:12px;padding:12px 16px}
+#lights i{width:clamp(26px,3.4vw,44px);aspect-ratio:1;border-radius:50%;background:#2a0b0b;box-shadow:inset 0 0 0 3px #111}
+#lights i.on{background:radial-gradient(circle at 40% 35%,#ff8a7a,#e01010 60%);box-shadow:0 0 22px #ff2a14}
+#lights.go i{background:radial-gradient(circle at 40% 35%,#b9ff9c,#16c43a 60%);box-shadow:0 0 22px #2cff5a}
+.screen{position:fixed;inset:0;z-index:5;display:grid;place-items:center;background:linear-gradient(180deg,rgba(6,8,12,.35),rgba(6,8,12,.82));padding:16px}
+.card{width:min(560px,100%);padding:clamp(20px,4vw,36px)}
+.card h1{margin:0;font-size:clamp(46px,8vw,76px);line-height:.95;font-weight:800;letter-spacing:.01em}
+.card h1 em{font-style:normal;color:var(--sig)}
+.card p{color:#d3d7de;font-weight:500;font-size:17px;line-height:1.45;margin:12px 0}
+.card ul{margin:0 0 18px;padding-left:18px;color:#d3d7de;font-weight:500;line-height:1.5}
+.btn{pointer-events:auto;font:800 22px "Barlow Condensed",sans-serif;background:var(--sig);color:#111;border:0;border-radius:4px;padding:12px 26px;min-height:48px;cursor:pointer}
+.btn:focus-visible{outline:3px solid #fff;outline-offset:2px}
+.btn.alt{background:transparent;color:var(--ink);border:1px solid var(--line);margin-left:8px}
+table{width:100%;border-collapse:collapse;font-size:18px;margin:10px 0 18px}
+td{padding:5px 6px;border-bottom:1px solid var(--line)}
+td:first-child{width:34px;font-weight:800}td:last-child{text-align:right;white-space:nowrap}
+tr.me td{color:var(--you)}
+.hide{display:none!important}
+#touch{position:fixed;inset:auto 0 0 0;height:42%;z-index:3;display:none;pointer-events:none}
+#touch button{pointer-events:auto;position:absolute;bottom:18px;width:84px;height:84px;border-radius:50%;border:1px solid rgba(255,255,255,.3);background:rgba(0,0,0,.28);color:#fff;font:800 20px "Barlow Condensed",sans-serif}
+#touch .l{left:16px}#touch .r{left:112px}#touch .b{right:112px}#touch .g{right:16px;height:120px;border-radius:42px}
+#touch button.on{background:rgba(255,106,26,.55)}
+@media (hover:none) and (pointer:coarse){#touch{display:block}#keys{display:none}#dash{bottom:140px}#total{display:none}}
+@media (max-width:700px){#board{display:none}#mirror{width:46vw}#map{width:96px;height:96px}}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="vig"></div>
+
+<div id="race" class="hud">
+  <div id="posbig" class="panel cell"><div class="k">POSITION</div><div class="v"><span id="pos">5</span><small>/12</small></div></div>
+  <div class="panel cell"><div class="k">LAP</div><div class="v"><span id="lapn">1</span><small>/<span id="lapt">2</span></small></div></div>
+</div>
+<div id="board" class="hud"></div>
+<div id="clock" class="hud">
+  <div id="mirror"></div>
+  <div id="lap" class="panel">0:00.000</div>
+  <div id="best">BEST —</div>
+</div>
+<canvas id="map" class="hud"></canvas>
+<canvas id="dash" class="hud"></canvas>
+<div id="total" class="hud panel">0:00.000</div>
+<div id="keys" class="hud panel">
+  <kbd>↑</kbd> アクセル <kbd>↓</kbd> ブレーキ <kbd>← →</kbd> ステア<br>
+  <kbd>Z</kbd>/<kbd>X</kbd> シフト <kbd>M</kbd> AT/MT <kbd>C</kbd> カメラ <kbd>R</kbd> コース復帰 <kbd>P</kbd> 一時停止
+</div>
+<div id="lights" class="hud panel hide"><i></i><i></i><i></i><i></i><i></i></div>
+<div id="msg" class="hud"></div>
+
+<div id="touch">
+  <button class="l" data-k="left">◀</button><button class="r" data-k="right">▶</button>
+  <button class="b" data-k="brake">BRAKE</button><button class="g" data-k="gas">GAS</button>
+</div>
+
+<div id="title" class="screen">
+  <div class="card panel">
+    <h1>GRID <em>FIVE</em></h1>
+    <p>リバーベンド・パーク・サーキット、雨上がりのクラブスプリント 2周。12台中 5番グリッドからスタート。</p>
+    <ul>
+      <li>5つの赤ランプが消えたらスタート</li>
+      <li>縁石は使ってOK、芝に出るとグリップが大きく落ちる</li>
+      <li>2周してチェッカーを受けた時点の順位がリザルト</li>
+    </ul>
+    <button id="go" class="btn">レーススタート</button>
+    <p id="load" style="font-size:14px;color:#a9b0bb;margin-bottom:0">読み込み中…</p>
+  </div>
+</div>
+<div id="result" class="screen hide">
+  <div class="card panel">
+    <h1 id="rtitle">FINISH</h1>
+    <table id="rtable"></table>
+    <button id="again" class="btn">もう一度</button>
+  </div>
+</div>
+<div id="pause" class="screen hide">
+  <div class="card panel"><h1>PAUSE</h1><p>P で再開</p><button id="resume" class="btn">再開</button><button id="restart" class="btn alt">リスタート</button></div>
+</div>
+
+<script type="importmap">{"imports":{"three":"./vendor/three.module.min.js"}}</script>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
